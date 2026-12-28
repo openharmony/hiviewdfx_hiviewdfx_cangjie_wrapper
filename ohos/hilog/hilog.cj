@@ -282,71 +282,153 @@ public class Hilog {
     init() {}
 }
 
-struct LogContentInfo {
-    var count: Int64
-    var isPriv: Bool
+struct FormatPlaceholder {
+    var endPos: Int64
+    var showPriv: Bool
+    var consumesArg: Bool
 
-    init(count!: Int64 = 0, isPriv!: Bool = true) {
-        this.count = count
-        this.isPriv = isPriv
+    init(endPos: Int64, showPriv: Bool, consumesArg: Bool) {
+        this.endPos = endPos
+        this.showPriv = showPriv
+        this.consumesArg = consumesArg
     }
 }
 
+func isFormatFlag(c: UInt8): Bool {
+    return c == b'-' || c == b'+' || c == b' ' || c == b'#' || c == b'0'
+}
+
+func isDecimalDigit(c: UInt8): Bool {
+    return c >= b'0' && c <= b'9'
+}
+
+func isLengthModifier(c: UInt8): Bool {
+    return c == b'h' || c == b'l' || c == b'j' || c == b'z' || c == b't' || c == b'L'
+}
+
+func isIntegerSpecifier(c: UInt8): Bool {
+    return c == b'd' || c == b'i' || c == b'o' || c == b'u' || c == b'x' || c == b'X'
+}
+
+func isFloatSpecifier(c: UInt8): Bool {
+    return c == b'f' || c == b'F' || c == b'e' || c == b'E' ||
+        c == b'g' || c == b'G' || c == b'a' || c == b'A'
+}
+
+func isFormatSpecifier(c: UInt8): Bool {
+    return isIntegerSpecifier(c) || isFloatSpecifier(c) || c == b'c' || c == b's' || c == b'p' || c == b'%'
+}
+
+func matchTag(formatStr: String, percentPos: Int64, tag: String): Bool {
+    let tagStart = percentPos + 1
+    let tagEnd = tagStart + tag.size
+    if (tagEnd > formatStr.size) {
+        return false
+    }
+    return formatStr[tagStart..tagEnd] == tag
+}
+
+func skipFlags(formatStr: String, start: Int64): Int64 {
+    var pos = start
+    while (pos < formatStr.size && isFormatFlag(formatStr[pos])) {
+        pos += 1
+    }
+    return pos
+}
+
+func skipDigits(formatStr: String, start: Int64): Int64 {
+    var pos = start
+    while (pos < formatStr.size && isDecimalDigit(formatStr[pos])) {
+        pos += 1
+    }
+    return pos
+}
+
+func skipLengthModifiers(formatStr: String, start: Int64): Int64 {
+    var pos = start
+    while (pos < formatStr.size && isLengthModifier(formatStr[pos])) {
+        pos += 1
+    }
+    return pos
+}
+
+// Skips flags, width, precision and length modifiers of a format specifier
+// and returns the index of the conversion specifier.
+func skipFormatModifiers(formatStr: String, start: Int64): Int64 {
+    var pos = skipFlags(formatStr, start)
+    pos = skipDigits(formatStr, pos)
+    if (pos < formatStr.size && formatStr[pos] == b'.') {
+        pos = skipDigits(formatStr, pos + 1)
+    }
+    return skipLengthModifiers(formatStr, pos)
+}
+
+// Parses the '%' placeholder starting at percentPos.
+// Returns a placeholder that only consumes the '%' itself and no argument
+// when the placeholder is invalid or incomplete.
+func parsePlaceholder(formatStr: String, percentPos: Int64): FormatPlaceholder {
+    let len = formatStr.size
+    var showPriv = true
+    var specPos = percentPos + 1
+    if (specPos < len && formatStr[specPos] == b'{') {
+        if (matchTag(formatStr, percentPos, "{public}")) {
+            showPriv = false
+            specPos += "{public}".size
+        } else if (matchTag(formatStr, percentPos, "{private}")) {
+            specPos += "{private}".size
+        } else {
+            return FormatPlaceholder(percentPos + 1, true, false)
+        }
+    }
+    let convPos = skipFormatModifiers(formatStr, specPos)
+    if (convPos >= len || !isFormatSpecifier(formatStr[convPos])) {
+        return FormatPlaceholder(percentPos + 1, showPriv, false)
+    }
+    return FormatPlaceholder(convPos + 1, showPriv, formatStr[convPos] != b'%')
+}
+
+func resolvePlaceholderValue(showPriv: Bool, arg: String): String {
+    if (showPriv && unsafe { FfiOHOSIsPrivateSwitchOn() }) {
+        return "<private>"
+    }
+    return arg
+}
+
 func parseLogContent(formatStr: String, args: Array<String>): String {
-    var logContent: String = ""
     if (args.isEmpty()) {
         return formatStr
     }
 
-    let size = args.size
     let len = formatStr.size
-    const PUBLIC_LEN:Int64 = 6
-    const PRIVATE_LEN:Int64 = 7
-    const PROPERTY_POS:Int64 = 2
-
-    var info: LogContentInfo = LogContentInfo()
+    var logContent: String = ""
+    var count: Int64 = 0
     var pos: Int64 = 0
     var lastPos: Int64 = 0
-    while (pos < len) {
-        var showPriv = true
 
+    while (pos < len) {
         if (formatStr[pos] != b'%') {
             pos += 1
             continue
         }
-
-        if (info.count >= size) {
+        if (count >= args.size) {
             break
         }
-
         if (pos > lastPos) {
             logContent += formatStr[lastPos..pos]
         }
-
-        if ((pos + PUBLIC_LEN + PROPERTY_POS) < formatStr.size &&
-            formatStr[(pos + PROPERTY_POS)..(pos + PROPERTY_POS + PUBLIC_LEN)] == "public") {
-            pos += (PUBLIC_LEN + PROPERTY_POS)
-            showPriv = false
-        } else if ((pos + PRIVATE_LEN + PROPERTY_POS) < formatStr.size &&
-            formatStr[(pos + PROPERTY_POS)..(pos + PROPERTY_POS + PRIVATE_LEN)] == "private") {
-            pos += (PRIVATE_LEN + PROPERTY_POS)
-        }
-
-        info.isPriv = showPriv && unsafe { FfiOHOSIsPrivateSwitchOn() }
-
-        if (info.isPriv) {
-            logContent += "<private>"
+        let placeholder = parsePlaceholder(formatStr, pos)
+        if (placeholder.consumesArg) {
+            logContent += resolvePlaceholderValue(placeholder.showPriv, args[count])
+            count += 1
         } else {
-            logContent += args[info.count]
+            logContent += "%"
         }
-        info.count += 1
-        pos += 1
+        pos = placeholder.endPos
         lastPos = pos
     }
 
     if (lastPos < len) {
         logContent += formatStr[lastPos..]
     }
-
     return logContent
 }
